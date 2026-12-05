@@ -427,3 +427,288 @@ class SeedFoodCommandTest(TestCase):
         self.assertEqual(form_box_b64.cleaned_data["image_url"], b64_sample)
 
 
+class FoodMobileApiTest(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.partner = User.objects.create_user(
+            username="mitra_mobile", password="password123", role="partner"
+        )
+        self.other_partner = User.objects.create_user(
+            username="mitra_lain", password="password123", role="partner"
+        )
+        self.buyer = User.objects.create_user(
+            username="buyer_mobile", password="password123", role="buyer"
+        )
+        self.resto_a = Restaurant.objects.create(
+            owner=self.partner,
+            nama="Bakery Senopati",
+            alamat="Jl. Senopati No. 1",
+            jam_buka=datetime.time(8, 0),
+            jam_tutup=datetime.time(21, 0),
+        )
+        self.resto_b = Restaurant.objects.create(
+            owner=self.other_partner,
+            nama="Bento Blok M",
+            alamat="Jl. Melawai No. 2",
+            jam_buka=datetime.time(10, 0),
+            jam_tutup=datetime.time(22, 0),
+        )
+        self.box_a1 = SurpriseBox.objects.create(
+            restaurant=self.resto_a,
+            nama_paket="Pastry Box",
+            harga_normal=100000,
+            harga_diskon=35000,
+            stok=2,
+        )
+        self.box_a2 = SurpriseBox.objects.create(
+            restaurant=self.resto_a,
+            nama_paket="Croissant Pack",
+            harga_normal=80000,
+            harga_diskon=40000,
+            stok=3,
+        )
+        self.box_b1 = SurpriseBox.objects.create(
+            restaurant=self.resto_b,
+            nama_paket="Bento Hemat",
+            harga_normal=50000,
+            harga_diskon=25000,
+            stok=10,
+        )
+
+    def tearDown(self):
+        cache.clear()
+
+    def test_api_restaurants_summary_search_and_sort(self):
+        from order.models import Order
+        from review.models import Review
+
+        completed_order = Order.objects.create(
+            pembeli=self.buyer,
+            surprise_box=self.box_a1,
+            jumlah=1,
+            harga_satuan=self.box_a1.harga_diskon,
+            status=Order.Status.COMPLETED,
+            kode_pickup="DS-REV01",
+        )
+        Review.objects.create(
+            order=completed_order,
+            rating=5,
+            comment="Rotinya masih hangat dan enak!",
+        )
+
+        res = self.client.get(reverse("food:api_restaurants"))
+        self.assertEqual(res.status_code, 200)
+        restaurants = res.json()["restaurants"]
+        self.assertEqual(len(restaurants), 2)
+
+        bakery = next(r for r in restaurants if r["id"] == self.resto_a.id)
+        self.assertEqual(bakery["jumlah_paket"], 2)
+        self.assertEqual(bakery["total_stok"], 5)
+        self.assertEqual(bakery["harga_diskon_min"], 35000.0)
+        self.assertEqual(bakery["harga_normal_min"], 100000.0)
+        self.assertEqual(bakery["diskon_persen_max"], 65)
+        self.assertEqual(bakery["rating_avg"], 5.0)
+        self.assertEqual(bakery["review_count"], 1)
+
+        # Search matching box name
+        res_search = self.client.get(reverse("food:api_restaurants") + "?q=Croissant")
+        self.assertEqual(len(res_search.json()["restaurants"]), 1)
+        self.assertEqual(res_search.json()["restaurants"][0]["id"], self.resto_a.id)
+
+        # Sort by harga ascending
+        res_harga = self.client.get(reverse("food:api_restaurants") + "?sort=harga")
+        self.assertEqual(res_harga.json()["restaurants"][0]["id"], self.resto_b.id)
+
+        # Sort by stok descending
+        res_stok = self.client.get(reverse("food:api_restaurants") + "?sort=stok")
+        self.assertEqual(res_stok.json()["restaurants"][0]["id"], self.resto_b.id)
+
+        # Sort by rating descending
+        res_rating = self.client.get(reverse("food:api_restaurants") + "?sort=rating")
+        self.assertEqual(res_rating.json()["restaurants"][0]["id"], self.resto_a.id)
+
+    def test_api_restaurant_detail_success_and_not_found(self):
+        from order.models import Order
+        from review.models import Review
+
+        completed_order = Order.objects.create(
+            pembeli=self.buyer,
+            surprise_box=self.box_a1,
+            jumlah=1,
+            harga_satuan=self.box_a1.harga_diskon,
+            status=Order.Status.COMPLETED,
+            kode_pickup="DS-REV02",
+        )
+        Review.objects.create(
+            order=completed_order,
+            rating=4,
+            comment="Pelayanan ramah dan cepat.",
+        )
+
+        res = self.client.get(
+            reverse("food:api_restaurant_detail", args=[self.resto_a.id])
+        )
+        self.assertEqual(res.status_code, 200)
+        detail = res.json()["restaurant"]
+        self.assertEqual(detail["nama"], "Bakery Senopati")
+        self.assertEqual(len(detail["surprise_boxes"]), 2)
+        self.assertEqual(len(detail["reviews"]), 1)
+        self.assertEqual(detail["reviews"][0]["reviewer"], "buyer_mobile")
+        self.assertEqual(detail["reviews"][0]["rating"], 4)
+
+        res_404 = self.client.get(
+            reverse("food:api_restaurant_detail", args=[999999])
+        )
+        self.assertEqual(res_404.status_code, 404)
+
+    def test_api_my_restaurants_permissions(self):
+        url = reverse("food:api_my_restaurants")
+        self.assertEqual(self.client.get(url).status_code, 401)
+
+        self.client.login(username="buyer_mobile", password="password123")
+        self.assertEqual(self.client.get(url).status_code, 403)
+
+        self.client.login(username="mitra_mobile", password="password123")
+        res = self.client.get(url)
+        self.assertEqual(res.status_code, 200)
+        my_list = res.json()["restaurants"]
+        self.assertEqual(len(my_list), 1)
+        self.assertEqual(my_list[0]["id"], self.resto_a.id)
+        self.assertEqual(len(my_list[0]["surprise_boxes"]), 2)
+
+    def test_api_partner_crud_restaurants_and_boxes(self):
+        create_resto_url = reverse("food:api_create_restaurant")
+
+        # Unauthenticated -> 401
+        res_unauth = self.client.post(
+            create_resto_url,
+            data=json.dumps({"nama": "X", "alamat": "Y"}),
+            content_type="application/json",
+        )
+        self.assertEqual(res_unauth.status_code, 401)
+
+        # Buyer -> 403
+        self.client.login(username="buyer_mobile", password="password123")
+        res_buyer = self.client.post(
+            create_resto_url,
+            data=json.dumps({"nama": "X", "alamat": "Y"}),
+            content_type="application/json",
+        )
+        self.assertEqual(res_buyer.status_code, 403)
+
+        # Populate cache before mutation
+        self.client.get(reverse("food:api_restaurants"))
+
+        # Partner invalid JSON -> 400
+        self.client.login(username="mitra_mobile", password="password123")
+        res_bad_json = self.client.post(
+            create_resto_url, data="{bad", content_type="application/json"
+        )
+        self.assertEqual(res_bad_json.status_code, 400)
+
+        # Partner create restaurant -> 201
+        res_create = self.client.post(
+            create_resto_url,
+            data=json.dumps(
+                {
+                    "nama": "Kopi Nusantara",
+                    "alamat": "Jl. Kemang No. 5",
+                    "jam_buka": "07:00",
+                    "jam_tutup": "21:00",
+                }
+            ),
+            content_type="application/json",
+        )
+        self.assertEqual(res_create.status_code, 201)
+        new_resto_id = res_create.json()["restaurant"]["id"]
+
+        # Cache invalidated so new restaurant appears immediately
+        all_restos = self.client.get(reverse("food:api_restaurants")).json()["restaurants"]
+        self.assertTrue(any(r["id"] == new_resto_id for r in all_restos))
+
+        # Other partner cannot edit -> 403
+        self.client.login(username="mitra_lain", password="password123")
+        res_forbidden_edit = self.client.post(
+            reverse("food:api_edit_restaurant", args=[new_resto_id]),
+            data=json.dumps({"nama": "Hack", "alamat": "Hack"}),
+            content_type="application/json",
+        )
+        self.assertEqual(res_forbidden_edit.status_code, 403)
+
+        # Owner edits restaurant -> 200
+        self.client.login(username="mitra_mobile", password="password123")
+        res_edit = self.client.post(
+            reverse("food:api_edit_restaurant", args=[new_resto_id]),
+            data=json.dumps({"nama": "Kopi Nusantara Baru", "alamat": "Jl. Kemang No. 9"}),
+            content_type="application/json",
+        )
+        self.assertEqual(res_edit.status_code, 200)
+        self.assertEqual(res_edit.json()["restaurant"]["nama"], "Kopi Nusantara Baru")
+
+        # Validation error on box create (harga_diskon > harga_normal) -> 400
+        create_box_url = reverse("food:api_create_surprise_box", args=[new_resto_id])
+        res_bad_box = self.client.post(
+            create_box_url,
+            data=json.dumps(
+                {
+                    "nama_paket": "Paket Invalid",
+                    "harga_normal": 20000,
+                    "harga_diskon": 30000,
+                    "stok": 5,
+                }
+            ),
+            content_type="application/json",
+        )
+        self.assertEqual(res_bad_box.status_code, 400)
+
+        # Valid create surprise box -> 201
+        res_box = self.client.post(
+            create_box_url,
+            data=json.dumps(
+                {
+                    "nama_paket": "Paket Kopi Sore",
+                    "harga_normal": 40000,
+                    "harga_diskon": 20000,
+                    "stok": 4,
+                }
+            ),
+            content_type="application/json",
+        )
+        self.assertEqual(res_box.status_code, 201)
+        new_box_id = res_box.json()["surprise_box"]["id"]
+
+        # Edit surprise box -> 200
+        res_box_edit = self.client.post(
+            reverse("food:api_edit_surprise_box", args=[new_box_id]),
+            data=json.dumps(
+                {
+                    "nama_paket": "Paket Kopi Malam",
+                    "harga_normal": 40000,
+                    "harga_diskon": 15000,
+                    "stok": 6,
+                }
+            ),
+            content_type="application/json",
+        )
+        self.assertEqual(res_box_edit.status_code, 200)
+        self.assertEqual(res_box_edit.json()["surprise_box"]["stok"], 6)
+
+        # Soft-delete surprise box -> 200
+        res_box_del = self.client.post(
+            reverse("food:api_delete_surprise_box", args=[new_box_id]),
+            data=json.dumps({}),
+            content_type="application/json",
+        )
+        self.assertEqual(res_box_del.status_code, 200)
+        self.assertFalse(SurpriseBox.objects.get(id=new_box_id).is_active)
+
+        # Soft-delete restaurant -> 200
+        res_del = self.client.post(
+            reverse("food:api_delete_restaurant", args=[new_resto_id]),
+            data=json.dumps({}),
+            content_type="application/json",
+        )
+        self.assertEqual(res_del.status_code, 200)
+        self.assertFalse(Restaurant.objects.get(id=new_resto_id).is_active)
+
+
