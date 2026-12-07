@@ -6,6 +6,7 @@ from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
+from django.core.cache import cache
 
 from order.models import Order
 
@@ -25,6 +26,10 @@ _RELATED = ("order__pembeli", "order__surprise_box__restaurant")
 # Format respons error untuk Flutter.
 def _fail(message, code=status.HTTP_400_BAD_REQUEST):
     return Response({"error": message}, status=code)
+
+# Menghapus cache setelah perubahan review tersimpan.
+def _invalidate_review_cache():
+    transaction.on_commit(cache.clear)
 
 
 # ViewSet untuk seluruh endpoint Review & Rating.
@@ -190,6 +195,8 @@ class ReviewViewSet(viewsets.GenericViewSet):
                 )
 
             return _fail("Data review tidak valid.")
+        
+        _invalidate_review_cache()
 
         review = Review.objects.select_related(
             *_RELATED
@@ -249,6 +256,8 @@ class ReviewViewSet(viewsets.GenericViewSet):
                 status.HTTP_403_FORBIDDEN
             )
 
+        _invalidate_review_cache()
+    
         review.refresh_from_db()
 
         return Response(self._serialize(review, request))
@@ -287,6 +296,7 @@ class ReviewViewSet(viewsets.GenericViewSet):
                 status.HTTP_403_FORBIDDEN
             )
 
+        _invalidate_review_cache()
         return Response({
             "message": "Review berhasil dihapus."
         })
@@ -336,6 +346,7 @@ class ReviewViewSet(viewsets.GenericViewSet):
                 status.HTTP_403_FORBIDDEN
             )
 
+        _invalidate_review_cache()      
         review.refresh_from_db()
 
         return Response(self._serialize(review, request))
