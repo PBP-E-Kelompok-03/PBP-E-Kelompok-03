@@ -61,6 +61,13 @@ class Review(models.Model):
     # "Makanannya enak, porsinya banyak, dan harganya murah."
     comment = models.TextField()
 
+    #Tag ulasan
+    # Menyimpan daftar tag yang dipilih pengguna.
+    tags = models.JSONField(
+        default=list,
+        blank=True
+    )
+
     # BALASAN PEMILIK RESTORAN
     # Balasan bersifat opsional sehingga restoran tidak wajib membalas.
     owner_reply = models.TextField(
