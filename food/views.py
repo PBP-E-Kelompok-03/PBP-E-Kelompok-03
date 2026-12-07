@@ -1,11 +1,15 @@
+import ipaddress
 import json
+import socket
+from urllib.parse import urljoin, urlparse
 
+import requests
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.core.cache import cache
 from django.core.exceptions import PermissionDenied
 from django.db.models import Q
-from django.http import Http404, JsonResponse
+from django.http import Http404, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
@@ -493,3 +497,126 @@ def delete_restaurant(request, restaurant_id):
     res.save()
     messages.success(request, f"restaurant '{res.nama_paket}' telah dihapus.")
     return redirect("food:restaurant_detail", restaurant_id=restaurant_id)
+
+
+MAX_PROXY_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MB
+PROXY_IMAGE_TIMEOUT = 5
+MAX_PROXY_REDIRECTS = 2
+
+
+def _validate_public_image_url(raw_url: str):
+    parsed = urlparse(raw_url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return "URL gambar tidak valid.", 400
+
+    hostname = parsed.hostname.lower().rstrip(".")
+    if (
+        hostname == "localhost"
+        or hostname.endswith(".local")
+        or hostname.endswith(".internal")
+    ):
+        return "Host tujuan tidak diizinkan.", 403
+
+    try:
+        addr_infos = socket.getaddrinfo(hostname, None)
+    except socket.gaierror:
+        return "Host gambar tidak dapat dijangkau.", 400
+
+    if not addr_infos:
+        return "Host gambar tidak memiliki alamat IP.", 400
+
+    for info in addr_infos:
+        ip_str = info[4][0]
+        try:
+            ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return "Alamat IP host tidak valid.", 403
+        if (
+            not ip.is_global
+            or ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            return "Host tujuan tidak diizinkan.", 403
+
+    return None
+
+
+@require_GET
+def api_proxy_image(request):
+    """
+    Proxy gambar eksternal yang aman (anti-SSRF, batas 5 MB, khusus image/* selain SVG)
+    untuk mengatasi pembatasan CORS pada Flutter Web.
+    """
+    raw_url = request.GET.get("url", "").strip()
+    if not raw_url:
+        return JsonResponse({"error": "Parameter url wajib diisi."}, status=400)
+
+    current_url = raw_url
+    resp = None
+    for _ in range(MAX_PROXY_REDIRECTS + 1):
+        validation_err = _validate_public_image_url(current_url)
+        if validation_err:
+            msg, code = validation_err
+            return JsonResponse({"error": msg}, status=code)
+
+        try:
+            resp = requests.get(
+                current_url,
+                timeout=PROXY_IMAGE_TIMEOUT,
+                stream=True,
+                allow_redirects=False,
+                headers={"User-Agent": "DibuangSayang-ImageProxy/1.0"},
+            )
+        except requests.RequestException:
+            return JsonResponse({"error": "Gagal mengambil gambar."}, status=502)
+
+        if resp.is_redirect or resp.is_permanent_redirect:
+            location = resp.headers.get("Location")
+            resp.close()
+            if not location:
+                return JsonResponse({"error": "Redirect gambar tidak valid."}, status=502)
+            current_url = urljoin(current_url, location)
+            resp = None
+            continue
+        break
+
+    if resp is None:
+        return JsonResponse({"error": "Terlalu banyak pengalihan gambar."}, status=502)
+
+    try:
+        if resp.status_code != 200:
+            return JsonResponse({"error": "Gagal mengambil gambar."}, status=502)
+
+        content_type = (
+            resp.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        )
+        if not content_type.startswith("image/") or content_type == "image/svg+xml":
+            return JsonResponse(
+                {"error": "URL tidak mengembalikan gambar yang valid."}, status=400
+            )
+
+        content_length = resp.headers.get("Content-Length", "").strip()
+        if content_length.isdigit() and int(content_length) > MAX_PROXY_IMAGE_BYTES:
+            return JsonResponse({"error": "Ukuran gambar melebihi batas 5 MB."}, status=413)
+
+        buf = bytearray()
+        for chunk in resp.iter_content(chunk_size=65536):
+            if not chunk:
+                continue
+            buf.extend(chunk)
+            if len(buf) > MAX_PROXY_IMAGE_BYTES:
+                return JsonResponse(
+                    {"error": "Ukuran gambar melebihi batas 5 MB."}, status=413
+                )
+    finally:
+        resp.close()
+
+    http_resp = HttpResponse(bytes(buf), content_type=content_type)
+    http_resp["Cache-Control"] = "public, max-age=86400"
+    http_resp["X-Content-Type-Options"] = "nosniff"
+    http_resp["Access-Control-Allow-Origin"] = "*"
+    return http_resp
