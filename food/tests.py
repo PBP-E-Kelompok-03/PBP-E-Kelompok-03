@@ -711,4 +711,95 @@ class FoodMobileApiTest(TestCase):
         self.assertEqual(res_del.status_code, 200)
         self.assertFalse(Restaurant.objects.get(id=new_resto_id).is_active)
 
+    def test_api_proxy_image_validation_and_ssrf_protection(self):
+        proxy_url = reverse("food:api_proxy_image")
+
+        # Missing url -> 400
+        self.assertEqual(self.client.get(proxy_url).status_code, 400)
+
+        # Non-http scheme -> 400
+        self.assertEqual(
+            self.client.get(proxy_url, {"url": "file:///etc/passwd"}).status_code,
+            400,
+        )
+
+        # Localhost / loopback / link-local -> 403
+        for blocked in (
+            "http://localhost/a.jpg",
+            "http://127.0.0.1/a.jpg",
+            "http://169.254.169.254/latest/meta-data",
+        ):
+            self.assertEqual(
+                self.client.get(proxy_url, {"url": blocked}).status_code, 403
+            )
+
+    @patch("food.views.requests.get")
+    @patch("food.views.socket.getaddrinfo")
+    def test_api_proxy_image_content_type_size_and_success(
+        self, mock_getaddrinfo, mock_requests_get
+    ):
+        proxy_url = reverse("food:api_proxy_image")
+        mock_getaddrinfo.return_value = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))
+        ]
+
+        # Non-image HTML -> 400
+        html_resp = MagicMock(
+            status_code=200,
+            is_redirect=False,
+            is_permanent_redirect=False,
+            headers={"Content-Type": "text/html; charset=utf-8"},
+        )
+        mock_requests_get.return_value = html_resp
+        self.assertEqual(
+            self.client.get(proxy_url, {"url": "https://example.com/page"}).status_code,
+            400,
+        )
+
+        # SVG rejected -> 400
+        svg_resp = MagicMock(
+            status_code=200,
+            is_redirect=False,
+            is_permanent_redirect=False,
+            headers={"Content-Type": "image/svg+xml"},
+        )
+        mock_requests_get.return_value = svg_resp
+        self.assertEqual(
+            self.client.get(proxy_url, {"url": "https://example.com/x.svg"}).status_code,
+            400,
+        )
+
+        # Oversized Content-Length -> 413
+        big_resp = MagicMock(
+            status_code=200,
+            is_redirect=False,
+            is_permanent_redirect=False,
+            headers={
+                "Content-Type": "image/jpeg",
+                "Content-Length": str(6 * 1024 * 1024),
+            },
+        )
+        mock_requests_get.return_value = big_resp
+        self.assertEqual(
+            self.client.get(proxy_url, {"url": "https://example.com/huge.jpg"}).status_code,
+            413,
+        )
+
+        # Valid JPEG image -> 200 with security + CORS headers
+        ok_resp = MagicMock(
+            status_code=200,
+            is_redirect=False,
+            is_permanent_redirect=False,
+            headers={"Content-Type": "image/jpeg", "Content-Length": "4"},
+        )
+        ok_resp.iter_content.return_value = [b"\xff\xd8\xff\xe0"]
+        mock_requests_get.return_value = ok_resp
+
+        res = self.client.get(proxy_url, {"url": "https://i.pinimg.com/test.jpg"})
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res["Content-Type"], "image/jpeg")
+        self.assertEqual(res["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(res["Access-Control-Allow-Origin"], "*")
+        self.assertEqual(res.content, b"\xff\xd8\xff\xe0")
+
 
