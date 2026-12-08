@@ -14,8 +14,7 @@ from django.utils.decorators import method_decorator
 from django.views.decorators.http import require_POST
 
 from .forms import RegisterForm
-from .google import fetch_google_keys
-from .models import User
+from .google import fetch_google_keys, google_user
 from .oauth import oauth
 from .ratelimit import LOGIN_LIMIT, LOGIN_WINDOW, rate_limit
 
@@ -66,25 +65,10 @@ def google_callback(request):
         messages.error(request, "Google sedang tidak bisa dihubungi. Masuk dengan username dan password.")
         return redirect("accounts:login")
 
-    info = token.get("userinfo") or {}
-    sub = info.get("sub")
-    email = info.get("email") or ""
-    if not sub or not email or not info.get("email_verified"):
-        messages.error(request, "Akun Google kamu tidak punya email yang terverifikasi.")
+    user, error = google_user(token.get("userinfo") or {})
+    if error:
+        messages.error(request, error)
         return redirect("accounts:login")
-
-    username = f"google_{sub}"
-    if User.objects.filter(email__iexact=email).exclude(username=username).exists():
-        messages.error(request, "Email ini sudah dipakai akun lain. Masuk dengan username dan password.")
-        return redirect("accounts:login")
-
-    user, created = User.objects.get_or_create(
-        username=username,
-        defaults={"email": email, "first_name": (info.get("name") or "")[:150]},
-    )
-    if created:
-        user.set_unusable_password()
-        user.save(update_fields=["password"])
 
     login(request, user)
     return _set_last_login(redirect("landing"))
