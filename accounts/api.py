@@ -5,6 +5,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
 from .forms import RegisterForm
+from .google import google_user, verify_id_token
 from .ratelimit import LOGIN_LIMIT, LOGIN_WINDOW, rate_limit
 
 
@@ -26,6 +27,20 @@ def login_api(request):
     if user is None or not user.is_active:
         return Response({"status": False, "message": "Username atau password salah."}, status=status.HTTP_401_UNAUTHORIZED)
     login(request, user)
+    return Response({"status": True, "message": "Login berhasil.", **UserSerializer(user).data})
+
+
+@rate_limit("login", LOGIN_LIMIT, LOGIN_WINDOW, as_json=True)
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def google_login_api(request):
+    info = verify_id_token(request.data.get("id_token", ""))
+    if info is None:
+        return Response({"status": False, "message": "Login dengan Google gagal."}, status=status.HTTP_401_UNAUTHORIZED)
+    user, error = google_user(info)
+    if error or not user.is_active:
+        return Response({"status": False, "message": error or "Akun tidak aktif."}, status=status.HTTP_400_BAD_REQUEST)
+    login(request, user, backend="django.contrib.auth.backends.ModelBackend")
     return Response({"status": True, "message": "Login berhasil.", **UserSerializer(user).data})
 
 
