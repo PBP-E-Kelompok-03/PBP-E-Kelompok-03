@@ -46,6 +46,10 @@ class OrderCreateSerializer(serializers.Serializer):
     jumlah = serializers.IntegerField(min_value=1, max_value=MAX_PER_ORDER, default=1)
 
 
+class OrderQuantitySerializer(serializers.Serializer):
+    jumlah = serializers.IntegerField(min_value=1, max_value=MAX_PER_ORDER)
+
+
 class PickupCodeSerializer(serializers.Serializer):
     kode_pickup = serializers.CharField()
 

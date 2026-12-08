@@ -12,7 +12,13 @@ from accounts.ratelimit import rate_limit
 from food.models import SurpriseBox
 
 from .models import Order
-from .serializers import BoxSerializer, OrderCreateSerializer, OrderSerializer, PickupCodeSerializer
+from .serializers import (
+    BoxSerializer,
+    OrderCreateSerializer,
+    OrderQuantitySerializer,
+    OrderSerializer,
+    PickupCodeSerializer,
+)
 from .views import ACTIVE, COMPLETE_LIMIT, COMPLETE_WINDOW, _available_boxes, _cancel, expire_stale_orders
 
 
@@ -49,6 +55,12 @@ class OrderViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.Ge
             raise PermissionDenied("Hanya pemilik restoran yang boleh mengelola pesanan ini.")
         return order
 
+    def get_buyer_order(self):
+        order = self.get_object()
+        if order.pembeli_id != self.request.user.id:
+            raise PermissionDenied("Kamu tidak berhak mengakses pesanan ini.")
+        return order
+
     def create(self, request):
         if not request.user.is_buyer:
             return _fail("Akun mitra tidak bisa memesan. Gunakan akun pembeli.", status.HTTP_403_FORBIDDEN)
@@ -77,11 +89,42 @@ class OrderViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.Ge
             return _fail("Kamu sudah punya pesanan aktif untuk paket ini.", status.HTTP_409_CONFLICT)
         return Response(OrderSerializer(order, context={"request": request}).data, status=status.HTTP_201_CREATED)
 
+    @action(detail=True, methods=["post"], url_path="ubah")
+    def change_quantity(self, request, pk=None):
+        """ubah jumlah pesanan yang masih pending, stok ikut disesuaikan"""
+        order = self.get_buyer_order()
+        serializer = OrderQuantitySerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        jumlah = serializer.validated_data["jumlah"]
+        selisih = jumlah - order.jumlah
+        with transaction.atomic():
+            changed = Order.objects.filter(
+                pk=order.pk, status=Order.Status.PENDING, jumlah=order.jumlah, surprise_box__isnull=False
+            ).update(jumlah=jumlah)
+            if not changed:
+                return _fail("Pesanan ini sudah tidak bisa diubah.")
+            box = SurpriseBox.objects.filter(pk=order.surprise_box_id, stok__gte=selisih)
+            if selisih and not box.update(stok=F("stok") - selisih):
+                transaction.set_rollback(True)
+                return _fail("Stok tidak cukup.")
+        order.refresh_from_db()
+        return Response(OrderSerializer(order, context={"request": request}).data)
+
+    @action(detail=True, methods=["post"], url_path="hapus")
+    def remove(self, request, pk=None):
+        """hapus riwayat pesanan yang batal atau kedaluwarsa"""
+        order = self.get_buyer_order()
+        # pesanan selesai tidak boleh dihapus karena ulasannya akan ikut terhapus
+        deleted, _ = Order.objects.filter(
+            pk=order.pk, status__in=[Order.Status.CANCELLED, Order.Status.EXPIRED]
+        ).delete()
+        if not deleted:
+            return _fail("Hanya pesanan yang batal atau kedaluwarsa yang bisa dihapus.")
+        return Response({"message": "Pesanan dihapus dari riwayat.", "status": "deleted"})
+
     @action(detail=True, methods=["post"])
     def cancel(self, request, pk=None):
-        order = self.get_object()
-        if order.pembeli_id != request.user.id:
-            raise PermissionDenied("Kamu tidak berhak mengakses pesanan ini.")
+        order = self.get_buyer_order()
         _, changed = _cancel(order.pk, [Order.Status.PENDING])
         if not changed:
             return _fail("Pesanan ini sudah tidak bisa dibatalkan.")
