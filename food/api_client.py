@@ -304,6 +304,7 @@ class FoodApiClient:
                     "reviewer": rev.order.pembeli.username,
                     "rating": rev.rating,
                     "comment": rev.comment,
+                    "tags" : rev.tags,
                     "owner_reply": rev.owner_reply,
                     "created_at": rev.created_at.isoformat(),
                 }

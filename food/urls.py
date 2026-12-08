@@ -22,4 +22,5 @@ urlpatterns = [
     path("api/boxes/", views.api_surprise_boxes, name="api_surprise_boxes"),
     path("api/boxes/<int:box_id>/edit/", views.api_edit_surprise_box, name="api_edit_surprise_box"),
     path("api/boxes/<int:box_id>/delete/", views.api_delete_surprise_box, name="api_delete_surprise_box"),
+    path("api/proxy-image/", views.api_proxy_image, name="api_proxy_image"),
 ]
